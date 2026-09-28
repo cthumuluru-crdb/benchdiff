@@ -105,8 +105,10 @@ func (r *roachprodBenchRunner) Prepare(ctx context.Context, suites ...*benchSuit
 	remoteBinariesDir := path.Join(r.remoteRoot, "binaries")
 	r.logf("preparing remote benchmark target %s", r.target)
 	r.logf("creating remote workspace %s", r.remoteRoot)
-	if err := r.roachprod(ctx, os.Stdout, os.Stderr, "run", r.target, "--", "mkdir", "-p", remoteBinariesDir); err != nil {
-		return errors.Wrap(err, "creating remote benchdiff directory")
+	if err := r.roachprodQuiet(
+		ctx, "creating remote benchdiff directory", "run", r.target, "--", "mkdir", "-p", remoteBinariesDir,
+	); err != nil {
+		return err
 	}
 
 	for _, bs := range suites {
@@ -121,19 +123,21 @@ func (r *roachprodBenchRunner) Prepare(ctx context.Context, suites ...*benchSuit
 		}
 
 		remoteSuiteDir := path.Join(r.remoteRoot, bs.side)
-		if err := r.roachprod(
-			ctx, os.Stdout, os.Stderr, "run", r.target, "--", "mkdir", "-p", remoteSuiteDir,
+		if err := r.roachprodQuiet(
+			ctx, fmt.Sprintf("creating remote directory for %s", bs.side),
+			"run", r.target, "--", "mkdir", "-p", remoteSuiteDir,
 		); err != nil {
-			return errors.Wrapf(err, "creating remote directory for %s", bs.side)
+			return err
 		}
 		remoteBinDir, staged := r.stagedBinDirs[bs.binDir]
 		if !staged {
 			remoteBinDir = path.Join(remoteBinariesDir, bs.side)
 			r.logf("uploading %s benchmark binaries to %s", bs.side, remoteBinDir)
-			if err := r.roachprod(
-				ctx, os.Stdout, os.Stderr, "put", r.target, bs.binDir, remoteBinDir,
+			if err := r.roachprodQuiet(
+				ctx, fmt.Sprintf("staging %s benchmark binaries", bs.side),
+				"put", r.target, bs.binDir, remoteBinDir,
 			); err != nil {
-				return errors.Wrapf(err, "staging %s benchmark binaries", bs.side)
+				return err
 			}
 			r.stagedBinDirs[bs.binDir] = remoteBinDir
 		} else {
@@ -176,7 +180,8 @@ func (r *roachprodBenchRunner) command(
 	// settings that must not become part of a remote benchmark.
 	remoteArgs = append(remoteArgs, commandEnv(nil, bs.env)...)
 	remoteArgs = append(remoteArgs, args...)
-	return benchCommand{args: remoteArgs}, nil
+	// The command's env applies to the local roachprod process, not the VM.
+	return benchCommand{env: roachprodEnv, args: remoteArgs}, nil
 }
 
 func (r *roachprodBenchRunner) Run(ctx context.Context, bs *benchSuite, run benchRun) error {
@@ -224,16 +229,22 @@ func (r *roachprodBenchRunner) logf(format string, args ...interface{}) {
 	fmt.Fprintf(r.log, "benchdiff: "+format+"\n", args...)
 }
 
+// roachprodEnv disables roachprod's update check. benchdiff invokes roachprod
+// many times per run, and every check makes a network request and repeats the
+// same warning.
+var roachprodEnv = []string{"ROACHPROD_DISABLE_UPDATE_CHECK=true"}
+
 func (r *roachprodBenchRunner) roachprod(
 	ctx context.Context, stdout, stderr io.Writer, args ...string,
 ) error {
 	return spawnWithEnvContext(
-		ctx, os.Stdin, stdout, stderr, nil, append([]string{"roachprod"}, args...)...,
+		ctx, os.Stdin, stdout, stderr, roachprodEnv, append([]string{"roachprod"}, args...)...,
 	)
 }
 
-// roachprodQuiet keeps roachprod's transfer progress from corrupting the
-// benchmark spinner. Its command output is included if the operation fails.
+// roachprodQuiet captures roachprod's output, which is mostly warnings and
+// transfer progress, so it does not clutter the terminal or corrupt the
+// benchmark spinner. The output is included if the operation fails.
 func (r *roachprodBenchRunner) roachprodQuiet(
 	ctx context.Context, operation string, args ...string,
 ) error {
