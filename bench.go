@@ -76,6 +76,69 @@ func testBinDirAt(t time.Time, ref string, pkgFilter []string) string {
 	return filepath.Join(testDirAt(t, ref), "bin", hash(pkgFilter))
 }
 
+// testBinCacheDir returns the directory that caches benchdiff binaries for a
+// git ref across runs. The key covers the build inputs benchdiff controls.
+// Toolchain or environment changes are not detected and need --rebuild.
+func testBinCacheDir(ref string, useBazel bool, pkgFilter []string, postCheckout string) string {
+	tool := "go"
+	if useBazel {
+		tool = "bazel"
+	}
+	h := fnv.New32a()
+	for _, s := range append(append([]string(nil), pkgFilter...), postCheckout) {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	return filepath.Join("benchdiff", "bin", ref, fmt.Sprintf("%s-%d", tool, h.Sum32()))
+}
+
+// currentBuildLink names the symlink in a binary cache directory that points
+// at the build new runs should use. Builds are never modified once published,
+// so a run can keep using its build while another run rebuilds.
+const currentBuildLink = "current"
+
+// newBuildDir creates an empty directory for a new build in cacheDir. Its name
+// doubles as the build's ID, which lets remote runners tell rebuilds apart.
+func newBuildDir(cacheDir string) (string, error) {
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(cacheDir, time.Now().UTC().Format(workspaceTimeFormat)+"-")
+}
+
+// currentBuild returns the published build in cacheDir, if there is one.
+func currentBuild(cacheDir string) (string, bool, error) {
+	id, err := os.Readlink(filepath.Join(cacheDir, currentBuildLink))
+	if os.IsNotExist(err) {
+		return "", false, nil
+	} else if err != nil {
+		return "", false, err
+	}
+	buildDir := filepath.Join(cacheDir, id)
+	if _, err := os.Stat(buildDir); os.IsNotExist(err) {
+		// The build was deleted by hand; treat the cache as empty.
+		return "", false, nil
+	} else if err != nil {
+		return "", false, err
+	}
+	return buildDir, true, nil
+}
+
+// publishBuild points cacheDir's current link at buildDir. Renaming a new link
+// over the old one means readers never see a missing or partial link.
+func publishBuild(cacheDir, buildDir string) error {
+	id := filepath.Base(buildDir)
+	tmpLink := filepath.Join(cacheDir, "."+id+"."+currentBuildLink)
+	if err := os.Symlink(id, tmpLink); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpLink, filepath.Join(cacheDir, currentBuildLink)); err != nil {
+		_ = os.Remove(tmpLink)
+		return err
+	}
+	return nil
+}
+
 // pkgToTestBin translates a Go package name into a test binary name.
 func pkgToTestBin(pkg string) string {
 	// Strip github.com prefix.

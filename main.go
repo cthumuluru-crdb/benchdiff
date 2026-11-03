@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"math"
 	"os"
 	"os/exec"
@@ -67,6 +66,8 @@ Options:
                             configure the git repo so that 'go build' succeeds
       --preview             show benchdiff text output while benchmarks are being run (default true)
   -b  --bazel               build the test binaries with bazel
+      --rebuild             rebuild test binaries instead of reusing ones cached
+                            from an earlier run of the same commit
   -s  --sort      <order>   sort output by 'delta' (largest first) or 'name'
       --csv                 output the results in a csv format
       --html                output the results in an HTML table
@@ -150,7 +151,7 @@ func run(ctx context.Context) error {
 	var itersPerTest int
 	var cpuProfile, memProfile, mutexProfile bool
 	var threshold float64
-	var useBazel bool
+	var useBazel, rebuild bool
 	var preview bool
 
 	pflag.Usage = func() { fmt.Fprintln(os.Stderr, usage) }
@@ -159,6 +160,7 @@ func run(ctx context.Context) error {
 	pflag.BoolVarP(&outHTML, "html", "", false, "")
 	pflag.BoolVarP(&outSheets, "sheets", "", false, "")
 	pflag.BoolVarP(&useBazel, "bazel", "b", false, "")
+	pflag.BoolVar(&rebuild, "rebuild", false, "")
 	pflag.StringVarP(&oldRef, "old", "o", "", "")
 	pflag.StringVarP(&newRef, "new", "n", "", "")
 	pflag.StringArrayVar(&oldEnvValues, "old-env", nil, "")
@@ -275,7 +277,7 @@ func run(ctx context.Context) error {
 			}
 		}
 
-		if err := buildBenches(ctx, pkgFilter, postChck, runTime, &oldSuite, &newSuite); err != nil {
+		if err := buildBenches(ctx, pkgFilter, postChck, runTime, rebuild, &oldSuite, &newSuite); err != nil {
 			return err
 		}
 		if err := runner.Prepare(ctx, &oldSuite, &newSuite); err != nil {
@@ -373,7 +375,12 @@ func parseGitRefs(oldRef, newRef string) (string, string, error) {
 }
 
 func buildBenches(
-	ctx context.Context, pkgFilter []string, postChck string, runTime time.Time, bss ...*benchSuite,
+	ctx context.Context,
+	pkgFilter []string,
+	postChck string,
+	runTime time.Time,
+	rebuild bool,
+	bss ...*benchSuite,
 ) error {
 	// Get the current branch so we can revert to it after, if possible.
 	if ref, ok, err := getCurSymbolicRef(); err != nil {
@@ -381,10 +388,14 @@ func buildBenches(
 	} else if ok {
 		defer checkoutRef(ref, "")
 	}
+	// Suites with the same ref share binaries, so rebuild each at most once.
+	rebuilt := make(map[string]bool)
 	for _, bs := range bss {
-		if err := bs.build(pkgFilter, postChck, runTime); err != nil {
+		cacheDir := testBinCacheDir(bs.ref, bs.useBazel, pkgFilter, postChck)
+		if err := bs.build(pkgFilter, postChck, runTime, rebuild && !rebuilt[cacheDir]); err != nil {
 			return err
 		}
+		rebuilt[cacheDir] = true
 	}
 	return nil
 }
@@ -777,7 +788,9 @@ func (bs *benchSuite) setWorkspace(t time.Time) {
 	}
 }
 
-func (bs *benchSuite) build(pkgFilter []string, postChck string, t time.Time) (err error) {
+func (bs *benchSuite) build(
+	pkgFilter []string, postChck string, t time.Time, rebuild bool,
+) (err error) {
 	if len(bs.testFiles) != 0 {
 		panic("benchSuite already built")
 	}
@@ -800,41 +813,28 @@ func (bs *benchSuite) build(pkgFilter []string, postChck string, t time.Time) (e
 		return err
 	}
 
-	// Create the binary directory in this invocation's isolated workspace.
-	bs.binDir = testBinDirAt(bs.workspaceTime, bs.ref, pkgFilter)
-	if _, err = os.Stat(bs.binDir); err == nil {
-		files, err := ioutil.ReadDir(bs.binDir)
+	// Reuse the binaries already built for this ref and build configuration.
+	// Unlike outputs and profiles, they are shared across runs.
+	cacheDir := testBinCacheDir(bs.ref, bs.useBazel, pkgFilter, postChck)
+	if !rebuild {
+		cachedDir, ok, err := currentBuild(cacheDir)
 		if err != nil {
-			return err
+			return errors.Wrap(err, "looking for cached test binaries")
 		}
-		for _, f := range files {
-			if f.IsDir() {
-				if !strings.HasSuffix(f.Name(), ".bazel") {
-					return errors.Errorf("unexpected directory %q", f.Name())
-				}
-				continue
-			}
-			bs.testFiles[f.Name()] = struct{}{}
+		if ok {
+			bs.binDir = cachedDir
+			return bs.loadTestFiles()
 		}
-		if len(bs.testFiles) > 0 {
-			return nil
-		}
-		// The bin directory exists but contains no test binaries. This can
-		// happen if a previous build was interrupted. Remove it and rebuild.
-		if err := os.RemoveAll(bs.binDir); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return errors.Wrap(err, "looking for test directory")
 	}
-	if err := os.MkdirAll(bs.binDir, 0700); err != nil {
-		return err
+	buildDir, err := newBuildDir(cacheDir)
+	if err != nil {
+		return errors.Wrap(err, "creating test binary directory")
 	}
-	// If the binaries are not generated successfully, delete the bin directory
-	// so we don't consider the build successful next time benchdiff runs.
+	// If the binaries are not generated successfully, delete the build so its
+	// partial contents are never published.
 	defer func() {
 		if err != nil {
-			_ = os.RemoveAll(bs.binDir)
+			_ = os.RemoveAll(buildDir)
 		}
 	}()
 
@@ -859,12 +859,34 @@ func (bs *benchSuite) build(pkgFilter []string, postChck string, t time.Time) (e
 	}
 	for i, pkg := range pkgs {
 		spinner.Update(ui.Fraction(i, len(pkgs)))
-		if testBin, ok, err := buildTestBin(pkg, bs.binDir); err != nil {
+		if testBin, ok, err := buildTestBin(pkg, buildDir); err != nil {
 			return err
 		} else if ok {
 			bs.testFiles[testBin] = struct{}{}
 		}
 		spinner.Update(ui.Fraction(i+1, len(pkgs)))
+	}
+	if err := publishBuild(cacheDir, buildDir); err != nil {
+		return errors.Wrap(err, "publishing test binaries")
+	}
+	bs.binDir = buildDir
+	return nil
+}
+
+// loadTestFiles records the test binaries in a previously built bs.binDir.
+func (bs *benchSuite) loadTestFiles() error {
+	files, err := os.ReadDir(bs.binDir)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		if f.IsDir() {
+			if !strings.HasSuffix(f.Name(), ".bazel") {
+				return errors.Errorf("unexpected directory %q", f.Name())
+			}
+			continue
+		}
+		bs.testFiles[f.Name()] = struct{}{}
 	}
 	return nil
 }
